@@ -81,7 +81,7 @@ size_t outside_bs(const void *map, size_t size, size_t stride, UINT64 base, UINT
   return DarwinOutsideRangesEx(map, size, stride, base, window, EFI_PAGE_SIZE, EFI_PAGE_SIZE, TRUE,
                                n ? ex : NULL, n, table, capacity, bytes);
 }
-UINT64 unused_start(const void *m, size_t s, size_t t) { UINT64 u; return DarwinWindowStart(m, s, t, 0x200000, 0, 1, 1, MAX_UINT64, 0, &u) + DarwinWindowUsable(m, s, t, 0, 0) + DARWIN_WINDOW_RESERVE(0); }
+UINT64 unused_start(const void *m, size_t s, size_t t) { UINT64 u; return DarwinWindowStart(m, s, t, 0x200000, 0, 1, 1, 0, MAX_UINT64, 0, &u) + DarwinWindowUsable(m, s, t, 0, 0) + DARWIN_WINDOW_RESERVE(0); }
 size_t unused_exclusions(const void *m, size_t s, size_t t, UINT8 *table, UINT64 *e) { return DarwinWindowExclusions(m, s, t, 0, 0, table, 0, e); }
 UINT64 dyn_window(const void *map, size_t size, size_t stride, UINT64 fallback,
                   UINT64 *out_min, UINT64 *out_max, UINT64 *out_usable) {
