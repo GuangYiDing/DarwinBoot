@@ -29,6 +29,11 @@ DarwinMemoryUsable (UINT32 Type)
   return (Type == EfiConventionalMemory) || (Type == EfiLoaderCode) || (Type == EfiLoaderData);
 }
 
+// Opt-in via boot-arg reclaim-bs=1: also treat non-runtime EfiBootServicesCode/Data above 4 GiB
+// as usable inside the high-DDR window after ExitBootServices (reclaims GBL fastboot download
+// buffer & DXE heap above 0xAA0000000 while keeping Reserved/Runtime/ACPI strictly excluded).
+STATIC BOOLEAN  mDarwinReclaimHighBootServices = FALSE;
+
 typedef struct {
   UINT64  Base;
   UINT64  Size;
@@ -90,7 +95,18 @@ STATIC
 BOOLEAN
 DarwinDescriptorRange (CONST EFI_MEMORY_DESCRIPTOR *Descriptor, BOOLEAN FreeOnly, UINT64 *Start, UINT64 *End)
 {
-  if ((FreeOnly ? (Descriptor->Type != EfiConventionalMemory) : !DarwinMemoryUsable (Descriptor->Type)) ||
+  BOOLEAN  Usable;
+
+  if (FreeOnly) {
+    Usable = (Descriptor->Type == EfiConventionalMemory);
+  } else {
+    Usable = DarwinMemoryUsable (Descriptor->Type) ||
+             (mDarwinReclaimHighBootServices &&
+              (Descriptor->PhysicalStart >= 0x100000000ULL) &&
+              ((Descriptor->Attribute & EFI_MEMORY_RUNTIME) == 0) &&
+              ((Descriptor->Type == EfiBootServicesCode) || (Descriptor->Type == EfiBootServicesData)));
+  }
+  if (!Usable ||
       (Descriptor->NumberOfPages == 0) ||
       (Descriptor->NumberOfPages > (MAX_UINT64 - Descriptor->PhysicalStart) / EFI_PAGE_SIZE)) {
     return FALSE;
