@@ -21,6 +21,7 @@
 #include "WindowSize.h"
 #include "MemoryWindow.h"
 #include "LoaderInputs.h"
+#include "DarwinIdentity.h"
 
 #define WINDOW_SIZE  SIZE_256MB
 #define BLOCK_SIZE   SIZE_2MB
@@ -58,6 +59,7 @@ typedef struct {
 
 STATIC EFI_HANDLE  mImage;
 UINT64 EFIAPI DarwinCurrentEl (VOID);
+BOOLEAN EFIAPI DarwinReadRndr (UINT64 *Out);
 VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
 VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
 
@@ -1155,6 +1157,189 @@ LocateInputs (
 }
 
 STATIC
+BOOLEAN
+TryReadIdentityFromVolume (EFI_FILE_PROTOCOL *VolRoot, DARWIN_DEVICE_IDENTITY *Out, BOOLEAN *HasUnixnuDir)
+{
+  EFI_FILE_PROTOCOL  *Dir;
+  VOID               *Buf;
+  UINTN              Size;
+  CONST CHAR8        *Err;
+
+  if (HasUnixnuDir != NULL) { *HasUnixnuDir = FALSE; }
+  if (VolRoot == NULL) { return FALSE; }
+  Dir = NULL;
+  if (!EFI_ERROR (VolRoot->Open (VolRoot, &Dir, L"EFI\\UniXNU", EFI_FILE_MODE_READ, 0)) && (Dir != NULL)) {
+    if (HasUnixnuDir != NULL) { *HasUnixnuDir = TRUE; }
+    Dir->Close (Dir);
+  } else {
+    return FALSE;
+  }
+  Buf = NULL;
+  Size = 0;
+  if (EFI_ERROR (ReadFile (VolRoot, L"EFI\\UniXNU\\IDENTITY.BIN", 256, &Buf, &Size))) {
+    return FALSE;
+  }
+  Err = DarwinIdentityParse ((CONST UINT8 *)Buf, Size, Out);
+  FreePool (Buf);
+  if (Err != NULL) {
+    Print (L"DARWINBOOT: EFI\\UniXNU\\IDENTITY.BIN ignored (%a)\n", Err);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+STATIC
+BOOLEAN
+TryPersistIdentityOnVolume (EFI_FILE_PROTOCOL *VolRoot, CONST DARWIN_DEVICE_IDENTITY *Id)
+{
+  EFI_FILE_PROTOCOL  *Existing;
+  EFI_FILE_PROTOCOL  *File;
+  UINT8              Packed[DARWIN_IDENTITY_V2_BYTES];
+  UINTN              Bytes;
+  EFI_STATUS         St;
+
+  if ((VolRoot == NULL) || !DarwinIdentityPack (Id, Packed)) { return FALSE; }
+  // Never overwrite an existing IDENTITY.BIN file (even if corrupt, leave for operator inspection).
+  Existing = NULL;
+  if (!EFI_ERROR (VolRoot->Open (VolRoot, &Existing, L"EFI\\UniXNU\\IDENTITY.BIN", EFI_FILE_MODE_READ, 0))) {
+    if (Existing != NULL) { Existing->Close (Existing); }
+    return FALSE;
+  }
+  File = NULL;
+  St = VolRoot->Open (VolRoot, &File, L"EFI\\UniXNU\\IDENTITY.BIN",
+                      EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
+  if (EFI_ERROR (St) || (File == NULL)) { return FALSE; }
+  Bytes = sizeof (Packed);
+  St = File->Write (File, &Bytes, Packed);
+  File->Flush (File);
+  File->Close (File);
+  return !EFI_ERROR (St) && (Bytes == sizeof (Packed));
+}
+
+STATIC
+VOID
+ResolveAndApplyIdentity (
+  IN     CONST UNIXNU_LOADER_BOOT_REQUEST  *Request,
+  IN     EFI_FILE_PROTOCOL                 *BootRoot,
+  IN OUT VOID                              **TreePtr,
+  IN OUT UINTN                             *TreeSizePtr
+  )
+{
+  DARWIN_DEVICE_IDENTITY           Id;
+  CONST CHAR8                      *Source = "none";
+  BOOLEAN                          FromEsp = FALSE;
+  BOOLEAN                          BootHasDir = FALSE;
+  EFI_HANDLE                       *Handles = NULL;
+  UINTN                            HandleCount = 0;
+  EFI_HANDLE                       OtherEspHandle = NULL;
+  UINTN                            I;
+  BOOLEAN                          Persisted = FALSE;
+  BOOLEAN                          NvOk = FALSE;
+  BOOLEAN                          RootOk = FALSE;
+
+  ZeroMem (&Id, sizeof (Id));
+  // Tier 1a: check boot volume first.
+  if (TryReadIdentityFromVolume (BootRoot, &Id, &BootHasDir)) {
+    Source = "ESP";
+    FromEsp = TRUE;
+  }
+  // Tier 1b: scan other mounted SimpleFileSystem volumes (so RAM fastboot boots find physical unixnu_esp).
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &HandleCount, &Handles))) {
+    for (I = 0; I < HandleCount; I++) {
+      EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *OtherFs = NULL;
+      EFI_FILE_PROTOCOL                *OtherRoot = NULL;
+      BOOLEAN                          HasDir = FALSE;
+      if (Handles[I] == Request->Volume) { continue; }
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&OtherFs)) ||
+          (OtherFs == NULL) || EFI_ERROR (OtherFs->OpenVolume (OtherFs, &OtherRoot)) || (OtherRoot == NULL)) {
+        continue;
+      }
+      if (!FromEsp && TryReadIdentityFromVolume (OtherRoot, &Id, &HasDir)) {
+        Source = "ESP-scan";
+        FromEsp = TRUE;
+      } else if (!HasDir) {
+        EFI_FILE_PROTOCOL  *Dir = NULL;
+        if (!EFI_ERROR (OtherRoot->Open (OtherRoot, &Dir, L"EFI\\UniXNU", EFI_FILE_MODE_READ, 0)) && (Dir != NULL)) {
+          HasDir = TRUE;
+          Dir->Close (Dir);
+        }
+      }
+      if (HasDir && (OtherEspHandle == NULL)) { OtherEspHandle = Handles[I]; }
+      OtherRoot->Close (OtherRoot);
+      if (FromEsp) { break; }
+    }
+  }
+  // Tier 2: deterministic derivation from live firmware FDT hardware serial (androidboot.serialno / /serial-number).
+  if (!Id.Present) {
+    EFI_MEMORY_DESCRIPTOR  *IdMap = NULL;
+    UINTN                  IdCap = 0, IdMapSize = 0, IdKey = 0, IdStride = 0;
+    if (!EFI_ERROR (GetMap (&IdMap, &IdCap, &IdMapSize, &IdKey, &IdStride))) {
+      UINT64  FdtAddr = LocateFirmwareFdt (IdMap, IdMapSize, IdStride);
+      if (FdtAddr != 0) {
+        CHAR8  HwSerial[64];
+        UINTN  HwLen = 0;
+        if (DarwinFdtExtractSerial ((CONST UINT8 *)(UINTN)FdtAddr, DARWIN_FDT_LIMIT, HwSerial, sizeof (HwSerial), &HwLen) &&
+            DarwinIdentityFromSeed ((CONST UINT8 *)HwSerial, HwLen, &Id)) {
+          Source = "FDT-serial";
+        }
+      }
+    }
+    if (IdMap != NULL) { FreePool (IdMap); }
+  }
+  // Tier 3: ARMv8 RNDR + CNTVCT_EL0 entropy fallback (boards without FDT serial).
+  if (!Id.Present) {
+    UINT64  Entropy[4];
+    UINTN   GotRndr = 0;
+    for (I = 0; I < 4; I++) {
+      UINT64  Val = 0;
+      UINTN   Try;
+      for (Try = 0; Try < 16; Try++) {
+        if (DarwinReadRndr (&Val)) { GotRndr++; break; }
+      }
+      Entropy[I] = Val ^ READ_SYSREG (cntvct_el0) ^ ((UINT64)I * 0x9E3779B97F4A7C15ULL);
+    }
+    if (DarwinIdentityFromSeed ((CONST UINT8 *)Entropy, sizeof (Entropy), &Id)) {
+      Source = (GotRndr != 0) ? "RNDR" : "CNTVCT";
+    }
+  }
+  // Auto-persist newly derived identity onto an existing EFI\UniXNU volume (prefer physical ESP over RAM disk).
+  if (Id.Present && !FromEsp) {
+    if (OtherEspHandle != NULL) {
+      EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *TargetFs = NULL;
+      EFI_FILE_PROTOCOL                *TargetRoot = NULL;
+      if (!EFI_ERROR (gBS->HandleProtocol (OtherEspHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&TargetFs)) &&
+          (TargetFs != NULL) && !EFI_ERROR (TargetFs->OpenVolume (TargetFs, &TargetRoot)) && (TargetRoot != NULL)) {
+        Persisted = TryPersistIdentityOnVolume (TargetRoot, &Id);
+        TargetRoot->Close (TargetRoot);
+      }
+    }
+    if (!Persisted && BootHasDir) {
+      Persisted = TryPersistIdentityOnVolume (BootRoot, &Id);
+    }
+  }
+  if (Handles != NULL) { FreePool (Handles); }
+
+  if (Id.Present && (*TreePtr != NULL) && (*TreeSizePtr <= SIZE_16MB - DARWIN_ADT_IDENTITY_PAD)) {
+    UINTN  NewCap = *TreeSizePtr + DARWIN_ADT_IDENTITY_PAD;
+    UINTN  NewSize = *TreeSizePtr;
+    UINT8  *Buf = AllocatePool (NewCap);
+    if (Buf != NULL) {
+      CopyMem (Buf, *TreePtr, *TreeSizePtr);
+      if (DarwinIdentityApplyToAdt (Buf, &NewSize, NewCap, &Id, Source, &NvOk, &RootOk)) {
+        FreePool (*TreePtr);
+        *TreePtr = Buf;
+        *TreeSizePtr = NewSize;
+        Print (L"DARWINBOOT: identity applied (source=%a nvram=%u root=%u persisted=%u)\n",
+               Source, NvOk ? 1U : 0U, RootOk ? 1U : 0U, Persisted ? 1U : 0U);
+      } else {
+        FreePool (Buf);
+        Print (L"DARWINBOOT: identity ADT apply skipped (source=%a)\n", Source);
+      }
+    }
+  }
+}
+
+STATIC
 EFI_STATUS
 EFIAPI
 Boot (
@@ -1290,6 +1475,9 @@ Boot (
   StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".adt");
   Status = ReadFile (Root, TreePath, SIZE_16MB, &Tree, &TreeSize);
   if (EFI_ERROR (Status)) { goto Fail; }
+  if (!DarwinBootArgDisabled (CommandLine, "identity=0")) {
+    ResolveAndApplyIdentity (Request, Root, &Tree, &TreeSize);
+  }
   Offset = 0;
   RamdiskOffset = MAX_UINTN;
   TrustCacheOffset = MAX_UINTN;

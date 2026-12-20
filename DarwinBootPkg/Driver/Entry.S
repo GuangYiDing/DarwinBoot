@@ -5,6 +5,20 @@ ASM_FUNC(DarwinCurrentEl)
   mrs x0, CurrentEL
   ret
 
+// BOOLEAN DarwinReadRndr(UINT64 *Out): reads ARMv8.5 RNDR when FEAT_RNG is present.
+ASM_FUNC(DarwinReadRndr)
+  mrs x1, id_aa64isar0_el1
+  ubfx x1, x1, #60, #4
+  cbz x1, 1f
+  .inst 0xd53b2401
+  b.eq 1f
+  str x1, [x0]
+  mov x0, #1
+  ret
+1:
+  mov x0, #0
+  ret
+
 // x0=PA, x1=size: write back and drop the data cache lines of a mapped range.
 ASM_FUNC(DarwinFlush)
   cbz x1, 2f
